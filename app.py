@@ -1,5 +1,6 @@
 import os
-import pymysql
+import random
+import sqlite3
 import streamlit as st
 from dotenv import load_dotenv
 from google import genai
@@ -11,41 +12,89 @@ st.set_page_config(
     layout="wide",
 )
 
-# 1. Load settings from .env
+# 1. Load API key from .env (local) or Streamlit Secrets (cloud)
 load_dotenv()
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "").strip()
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_PORT = int(os.getenv("DB_PORT", "3306"))
-DB_USER = os.getenv("DB_USER", "root")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "1234")
-DB_NAME = os.getenv("DB_NAME", "mystore")
+if not GOOGLE_API_KEY and "GOOGLE_API_KEY" in st.secrets:
+    GOOGLE_API_KEY = str(st.secrets["GOOGLE_API_KEY"]).strip()
 
+DB_PATH = os.path.join(os.path.dirname(__file__), "mystore.db")
 MODEL_NAME = "gemini-3.5-flash-lite"
 
 
-# 2. MySQL database helpers
-def run_sql(query):
-    """Connect to MySQL, run a SQL query, and return all rows."""
-    conn = pymysql.connect(
-        host=DB_HOST,
-        port=DB_PORT,
-        user=DB_USER,
-        password=DB_PASSWORD,
-        database=DB_NAME,
-        cursorclass=pymysql.cursors.DictCursor,
-    )
+# 2. SQLite database setup & helpers (built into Python, no server needed)
+def init_db():
+    """Create and seed mystore.db automatically if it does not exist yet."""
+    conn = sqlite3.connect(DB_PATH)
     with conn:
-        with conn.cursor() as cursor:
-            cursor.execute(query)
-            return cursor.fetchall()
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS t_shirts (
+                t_shirt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                brand TEXT NOT NULL CHECK (brand IN ('Van Huesen', 'Levi', 'Nike', 'Adidas')),
+                color TEXT NOT NULL CHECK (color IN ('Red', 'Blue', 'Black', 'White')),
+                size TEXT NOT NULL CHECK (size IN ('XS', 'S', 'M', 'L', 'XL')),
+                price INTEGER NOT NULL CHECK (price BETWEEN 10 AND 50),
+                stock_quantity INTEGER NOT NULL,
+                UNIQUE (brand, color, size)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS discounts (
+                discount_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                t_shirt_id INTEGER NOT NULL,
+                pct_discount REAL NOT NULL CHECK (pct_discount BETWEEN 0 AND 100),
+                FOREIGN KEY (t_shirt_id) REFERENCES t_shirts(t_shirt_id)
+            )
+            """
+        )
+
+        count = conn.execute("SELECT COUNT(*) FROM t_shirts").fetchone()[0]
+        if count == 0:
+            rng = random.Random(42)
+            brands = ["Van Huesen", "Levi", "Nike", "Adidas"]
+            colors = ["Red", "Blue", "Black", "White"]
+            sizes = ["XS", "S", "M", "L", "XL"]
+
+            combos = [(b, c, s) for b in brands for c in colors for s in sizes]
+            rng.shuffle(combos)
+            for brand, color, size in combos[:65]:
+                conn.execute(
+                    "INSERT INTO t_shirts (brand, color, size, price, stock_quantity) VALUES (?, ?, ?, ?, ?)",
+                    (brand, color, size, rng.randint(10, 50), rng.randint(10, 100)),
+                )
+
+            sample_discounts = [
+                (1, 10.0), (2, 15.0), (3, 20.0), (4, 5.0), (5, 25.0),
+                (6, 10.0), (7, 15.0), (8, 30.0), (9, 20.0), (10, 45.0),
+            ]
+            conn.executemany(
+                "INSERT INTO discounts (t_shirt_id, pct_discount) VALUES (?, ?)",
+                sample_discounts,
+            )
+    conn.close()
+
+
+def run_sql(query):
+    """Run a SQL query on SQLite and return all rows as dictionaries."""
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(query).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 @st.cache_resource
 def get_database_schema():
-    """Fetch table definitions so Gemini knows the exact tables and columns."""
-    tables = [list(row.values())[0] for row in run_sql("SHOW TABLES")]
-    parts = [run_sql(f"SHOW CREATE TABLE `{t}`")[0]["Create Table"] for t in tables]
-    return "\n\n".join(parts)
+    """Fetch SQLite CREATE TABLE statements so Gemini knows the exact schema."""
+    rows = run_sql(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+    )
+    return "\n\n".join(row["sql"] for row in rows if row.get("sql"))
 
 
 # 3. Google Gemini helper
@@ -65,11 +114,11 @@ def clean_sql(text):
     return text.replace("```sql", "").replace("```", "").strip().rstrip(";")
 
 
-# 4. Main pipeline: English -> SQL -> MySQL -> English Answer
+# 4. Main pipeline: English -> SQL -> SQLite -> English Answer
 def answer_question(question, schema):
     with st.spinner("🤖 Generating SQL query with Gemini..."):
         sql_system = (
-            "You are a MySQL expert. Return ONLY a single valid, read-only MySQL SELECT query. "
+            "You are a SQLite expert. Return ONLY a single valid, read-only SQLite SELECT query. "
             "No markdown, no backticks, no explanation. Use only the provided schema."
         )
         sql_prompt = f"Schema:\n{schema}\n\nQuestion: {question}\n\nSQL Query:"
@@ -78,8 +127,8 @@ def answer_question(question, schema):
     with st.expander("🔍 Generated SQL Query", expanded=False):
         st.code(sql_query, language="sql")
 
-    with st.spinner("⚡ Running query on MySQL..."):
-        if not sql_query.upper().lstrip("(").startswith(("SELECT", "WITH", "SHOW", "DESCRIBE")):
+    with st.spinner("⚡ Running query on SQLite..."):
+        if not sql_query.upper().lstrip("(").startswith(("SELECT", "WITH", "PRAGMA", "EXPLAIN")):
             raise ValueError("Only read-only SELECT queries are allowed.")
         rows = run_sql(sql_query)
 
@@ -111,21 +160,27 @@ def answer_question(question, schema):
 # 5. Streamlit UI
 def main():
     st.title("🔍 Gemini SQL Query Assistant")
-    st.markdown("Ask questions about your MySQL database in plain English.")
+    st.markdown("Ask questions about your store database in plain English.")
 
     if not GOOGLE_API_KEY:
-        st.error("GOOGLE_API_KEY not found in .env.")
+        st.error("GOOGLE_API_KEY not found in .env or Streamlit Secrets.")
         st.stop()
+
+    init_db()
 
     with st.sidebar:
         st.header("Database Info")
-        st.write(f"**Host:** {DB_HOST}:{DB_PORT}")
-        st.write(f"**Database:** {DB_NAME}")
-        st.write(f"**User:** {DB_USER}")
+        st.write("**Engine:** SQLite (Embedded)")
+        st.write("**Database:** `mystore.db`")
 
         if st.button("Test Connection"):
             try:
-                tables = [list(r.values())[0] for r in run_sql("SHOW TABLES")]
+                tables = [
+                    r["name"]
+                    for r in run_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                    )
+                ]
                 st.success("✅ Database connected!")
                 st.write("**Available Tables:**")
                 for t in tables:
